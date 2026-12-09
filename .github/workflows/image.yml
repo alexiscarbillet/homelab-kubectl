@@ -1,0 +1,91 @@
+# Builds ghcr.io/alexiscarbillet/homelab-kubectl. Tag <KUBECTL_VERSION>-r<REVISION> from the
+# Dockerfile's ARGs; pushed only if that tag does not exist yet (tags are immutable: nodes use their
+# cached copy, heals need no internet).
+#
+# Every run (and weekly, because new CVEs appear without a commit): build, smoke-test the tools the
+# scripts call, Trivy scan (HIGH/CRITICAL with a fix fails: bump REVISION to rebuild on the patched
+# packages). Plain docker commands, no docker/* actions: fewer third-party pins.
+name: image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/alexiscarbillet/homelab-kubectl
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag from the Dockerfile
+        id: tag
+        run: |
+          v=$(sed -n 's/^ARG KUBECTL_VERSION=//p' Dockerfile)
+          r=$(sed -n 's/^ARG REVISION=//p' Dockerfile)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$r" =~ ^[0-9]+$ ]] || { echo "bad ARGs: '$v' '$r'"; exit 1; }
+          echo "tag=${v}-r${r}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: docker build --pull --tag "${IMAGE}:${TAG}" .
+
+      - name: Smoke test
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          docker run --rm "${IMAGE}:${TAG}" bash -euo pipefail -c '
+            for t in kubectl curl jq nsenter date grep; do command -v "$t"; done
+            kubectl version --client
+            date -u -d "2026-12-09T22:23:00Z" +%s
+            date -u -d "2027-01-01 00:00:00" +%s'
+
+      - name: Install trivy
+        run: |
+          curl -fsSLo /tmp/trivy.tgz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy
+
+      - name: Trivy
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          trivy image --ignore-unfixed --no-progress "${IMAGE}:${TAG}"
+          trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress "${IMAGE}:${TAG}"
+
+      - name: Push (new tag only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          if docker manifest inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
+            echo "${IMAGE}:${TAG} already published: not overwritten (bump REVISION to rebuild)"
+          else
+            docker push "${IMAGE}:${TAG}"
+          fi
+          docker logout ghcr.io

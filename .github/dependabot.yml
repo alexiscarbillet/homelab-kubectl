@@ -1,0 +1,19 @@
+# Weekly base-image and Actions updates, 7 days after a release. kubectl is a pinned download: bump
+# it by hand (see the Dockerfile). A merged base-image PR does not change the tag: also bump
+# REVISION, or the new base is never published.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
